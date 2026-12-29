@@ -74,15 +74,6 @@ const KNOWN_GENERICS = new Set([
 ]);
 
 const HTTP_METHODS = new Set(["get", "post", "put", "delete", "patch"]);
-const INTERNAL_PROPS = new Set([
-	"decorator",
-	"store",
-	"derive",
-	"resolve",
-	"schema",
-	"standaloneSchema",
-	"response",
-]);
 const VALID_IDENT = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/;
 
 /** Fingerprint properties used to detect structurally-expanded Array types. */
@@ -132,13 +123,13 @@ const MAX_RESOLVE_DEPTH = 10;
  * 1. Handle arrays, tuples, unions, intersections, and known generics directly.
  * 2. For object types, first try getText() with alias-preserving flags. If the
  *    result is clean (no expanded array noise), use it as-is.
- * 3. Only fall back to recursive property iteration when the getText() output
- *    contains telltale signs of structural array expansion.
+ * 3. Walk properties for Elysia status maps and noisy compiler output.
  */
 function resolveTypeText(
 	type: Type,
 	enclosingNode: TypeAliasDeclaration,
 	depth = 0,
+	context?: "response" | "status",
 ): string {
 	// Guard against infinite recursion on circular types
 	if (depth > MAX_RESOLVE_DEPTH) {
@@ -172,7 +163,7 @@ function resolveTypeText(
 	if (type.isUnion()) {
 		const parts = type
 			.getUnionTypes()
-			.map((t) => resolveTypeText(t, enclosingNode, depth + 1));
+			.map((t) => resolveTypeText(t, enclosingNode, depth + 1, context));
 		// Deduplicate to avoid "string | null | undefined | undefined"
 		const unique = [...new Set(parts)];
 
@@ -289,19 +280,36 @@ function resolveTypeText(
 			}
 		}
 
-		// Try getText() first — if it's clean, use it directly
+		if (
+			context === "status" &&
+			type.getAliasSymbol()?.getName() === "ValidationProblem"
+		) {
+			return type.getText(
+				enclosingNode,
+				TypeFormatFlags.InTypeAlias | TypeFormatFlags.NoTruncation,
+			);
+		}
+
+		// Elysia combines route and parent responses by HTTP status.
+		const statusMap =
+			context === "response" &&
+			!numberIndexType &&
+			!type.getStringIndexType() &&
+			type.getProperties().every((prop) => /^\d{3}$/.test(prop.getName()));
 		const text = type.getText(
 			enclosingNode,
 			TypeFormatFlags.UseAliasDefinedOutsideCurrentScope |
 				TypeFormatFlags.NoTruncation,
 		);
 
-		if (!EXPANDED_ARRAY_RE.test(text) && !DUPLICATE_UNION_RE.test(text)) {
+		if (
+			!statusMap &&
+			!EXPANDED_ARRAY_RE.test(text) &&
+			!DUPLICATE_UNION_RE.test(text)
+		) {
 			return text;
 		}
 
-		// getText() contains expanded-array noise — recurse into properties
-		// to resolve each one individually, collapsing arrays at every level
 		const properties = type.getProperties();
 		if (properties.length > 0 && type.getCallSignatures().length === 0) {
 			const entries: string[] = [];
@@ -316,11 +324,17 @@ function resolveTypeText(
 					.some((node) => Node.isReadonlyable(node) && node.isReadonly())
 					? "readonly "
 					: "";
-				const resolved = resolveTypeText(propType, enclosingNode, depth + 1);
+				const resolved = resolveTypeText(
+					propType,
+					enclosingNode,
+					depth + 1,
+					statusMap ? "status" : undefined,
+				);
 
-				const key = VALID_IDENT.test(propName)
-					? propName
-					: JSON.stringify(propName);
+				const key =
+					statusMap || VALID_IDENT.test(propName)
+						? propName
+						: JSON.stringify(propName);
 				entries.push(`${readonly}${key}${optional}: ${resolved}`);
 			}
 
@@ -563,6 +577,8 @@ function generateDocsFromType(
 					routeTypes[key] = resolveTypeText(
 						methodProp.getTypeAtLocation(typeAlias),
 						typeAlias,
+						0,
+						key === "response" ? key : undefined,
 					);
 				}
 			}
@@ -598,22 +614,7 @@ function generateDocsFromType(
 				"</details>\n\n",
 				"---\n\n",
 			);
-		} else if (propName === "~Routes") {
-			parts.push(
-				generateDocsFromType(
-					propType,
-					typeAlias,
-					"",
-					sdkImport,
-					sdkClientName,
-					sdkClientOptions,
-				),
-			);
-		} else if (
-			!INTERNAL_PROPS.has(propName) &&
-			!propName.startsWith("~") &&
-			!propName.startsWith("_")
-		) {
+		} else if (!propName.startsWith("~") && !propName.startsWith("_")) {
 			const separator = propName.startsWith(":") && !path ? "" : "/";
 			parts.push(
 				generateDocsFromType(
@@ -683,10 +684,12 @@ export function generateDocs(options: GenerateDocsOptions): void {
 			continue;
 		}
 
+		const appType = typeAlias.getType();
+		const routes = appType.getProperty("~Routes")?.getTypeAtLocation(typeAlias);
 		parts.push(
 			`## ${appName[0].toUpperCase() + appName.slice(1)} API\n\n`,
 			generateDocsFromType(
-				typeAlias.getType(),
+				routes ?? appType,
 				typeAlias,
 				"",
 				sdkImport,
